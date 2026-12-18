@@ -1,0 +1,55 @@
+name: blacksmith-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - name: environment
+        run: |
+          echo "== date =="; date -u
+          echo "== uname =="; uname -a
+          echo "== os =="; cat /etc/os-release | head -3
+          echo "== nproc =="; nproc
+          echo "== cpu =="; lscpu | egrep 'Model name|CPU\(s\):|Thread|Core|Socket|CPU max|CPU min|MHz' || true
+          echo "== cgroup cpu.max =="; cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo "no cpu.max"
+          echo "== free =="; free -h
+          echo "== df =="; df -h / | tail -1
+          echo "== runner =="; echo "RUNNER_NAME=$RUNNER_NAME RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+          echo "== gcc =="; gcc --version | head -1 || echo "no gcc"
+      - name: cpu benchmark
+        run: |
+          cat > /tmp/bench.c <<'C'
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <time.h>
+          int main(void){
+            /* integer-heavy loop, roughly engine-shaped: hashing + table lookups */
+            uint64_t x=0x9E3779B97F4A7C15ULL, s=0;
+            struct timespec a,b; clock_gettime(CLOCK_MONOTONIC,&a);
+            long iters=0;
+            for(int rep=0; rep<200; rep++){
+              for(long i=0;i<10000000L;i++){
+                x ^= x<<13; x ^= x>>7; x ^= x<<17;
+                s += (x>>32) & 0xFFFF; s ^= x & 0xFF;
+              }
+              iters += 10000000L;
+              clock_gettime(CLOCK_MONOTONIC,&b);
+              double el=(b.tv_sec-a.tv_sec)+(b.tv_nsec-a.tv_nsec)/1e9;
+              if(el>=10.0) break;
+            }
+            clock_gettime(CLOCK_MONOTONIC,&b);
+            double el=(b.tv_sec-a.tv_sec)+(b.tv_nsec-a.tv_nsec)/1e9;
+            printf("iters=%ld seconds=%.3f Miters_per_sec=%.1f checksum=%llu\n",
+                   iters, el, iters/el/1e6, (unsigned long long)s);
+            return 0;
+          }
+          C
+          gcc -O2 -o /tmp/bench /tmp/bench.c
+          echo "== single core =="; /tmp/bench
+          echo "== all cores in parallel =="
+          N=$(nproc); [ "$N" -gt 8 ] && N=8
+          time (for i in $(seq 1 $N); do /tmp/bench & done; wait)
